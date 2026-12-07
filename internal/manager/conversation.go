@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -173,6 +176,10 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if _, ok := w.(http.Flusher); !ok {
+		writeHTTPError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
 	claimSessionIDs := []string{""}
 	if session.nativeID != "" {
 		claimSessionIDs = []string{session.managerID, session.nativeID, ""}
@@ -198,10 +205,10 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 		managerSessionID:    session.managerID,
 		searchAccessOwnerID: principal.User.UserID,
 	}
-	defer runner.releaseConversationClaim()
 	if session.nativeID == "" {
 		session, err = s.createConversationSession(r.Context(), principal, &runner, req)
 		if err != nil {
+			runner.releaseConversationClaim()
 			status, message := endpointErrorStatus(err)
 			writeHTTPError(w, status, "Agent session startup failed. "+message)
 			return
@@ -209,41 +216,51 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	runner.managerSessionID = session.managerID
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeHTTPError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	if err := s.writeConversationEvent(w, flusher, conversationEvent{
-		Type:      "session",
-		NodeID:    agent.NodeID,
-		AgentID:   agent.AgentID,
-		SessionID: session.managerID,
-	}); err != nil {
-		return
+	streamCtx, detach := context.WithCancel(ctx)
+	defer detach()
+	stream := conversationResponseStream{
+		ctx:    streamCtx,
+		detach: detach,
+		events: make(chan []byte, conversationResponseBuffer),
 	}
-	s.completeConversationRequest(
-		r.Context(),
-		w,
-		flusher,
-		&runner,
-		agent,
-		session,
-		principal,
-		req,
-		resumeReq,
-		prompt,
-	)
+	runCtx := logging.With(s.turnContext, logging.FromContext(ctx)...)
+	go func() {
+		defer close(stream.events)
+		defer runner.releaseConversationClaim()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logging.Error(
+					runCtx,
+					"conversation execution panicked",
+					slog.Any("panic", recovered),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
+		}()
+		s.completeConversationRequest(
+			runCtx,
+			stream,
+			stream,
+			&runner,
+			agent,
+			session,
+			principal,
+			req,
+			resumeReq,
+			prompt,
+		)
+	}()
+	stream.relay(w)
 }
 
 func (s *Service) completeConversationRequest(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	agent Agent,
@@ -253,6 +270,12 @@ func (s *Service) completeConversationRequest(
 	resumeReq conversationResumeRequest,
 	prompt []map[string]any,
 ) {
+	_ = s.writeConversationEvent(w, flusher, conversationEvent{
+		Type:      "session",
+		NodeID:    agent.NodeID,
+		AgentID:   agent.AgentID,
+		SessionID: session.managerID,
+	})
 	if req.InitializeOnly {
 		_ = s.writeConversationEvent(w, flusher, conversationEvent{
 			Type:      "done",
@@ -630,7 +653,7 @@ func (s *Service) rollbackProvisionalConversationSession(
 
 func (s *Service) promptConversation(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -656,7 +679,7 @@ func (s *Service) promptConversation(
 
 func (s *Service) promptConversationOnce(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -669,16 +692,13 @@ func (s *Service) promptConversationOnce(
 		s.expireConversationSearchAccess(ctx, runner, session)
 		return false, err
 	}
-	if err := s.writeConversationEvent(w, flusher, conversationEvent{
+	startedEvent := conversationEvent{
 		Type:      "turn_started",
 		NodeID:    runner.agentConn.nodeID,
 		AgentID:   runner.agentConn.agentID,
 		SessionID: session.managerID,
 		TurnID:    turnID,
 		Status:    "running",
-	}); err != nil {
-		s.expireConversationSearchAccess(ctx, runner, session)
-		return false, err
 	}
 	params := map[string]any{
 		"sessionId": session.managerID,
@@ -693,6 +713,12 @@ func (s *Service) promptConversationOnce(
 		if err != nil {
 			s.expireConversationSearchAccess(ctx, runner, session)
 			return false, fmt.Errorf("sending the message to the agent failed. %w", err)
+		}
+		if attempt == 0 {
+			if err := s.writeConversationEvent(w, flusher, startedEvent); err != nil {
+				cancel()
+				return false, err
+			}
 		}
 		completed, streamErr := s.streamConversationUntilPromptDone(
 			ctx,
@@ -738,7 +764,7 @@ func (s *Service) promptConversationOnce(
 
 func (s *Service) resumeConversation(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -1077,7 +1103,7 @@ func (r *conversationRunner) sendWorkerResponseRaw(ctx context.Context, payload 
 
 func (s *Service) streamConversationUntilPromptDone(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -1158,7 +1184,7 @@ func (s *Service) streamConversationUntilPromptDone(
 
 func (s *Service) drainConversationSSE(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -1189,7 +1215,7 @@ func (s *Service) drainConversationSSE(
 
 func (s *Service) writeConversationACPEvent(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	runner *conversationRunner,
 	session conversationSession,
@@ -1883,7 +1909,7 @@ func resetConversationIdleTimer(timer *time.Timer) {
 
 func (s *Service) writeConversationTurnDone(
 	ctx context.Context,
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	agent *ACPTunnelAgent,
 	session conversationSession,
@@ -1950,7 +1976,7 @@ func persistConversationTurnDone(
 }
 
 func (s *Service) writeConversationEvent(
-	w http.ResponseWriter,
+	w io.Writer,
 	flusher http.Flusher,
 	event conversationEvent,
 ) error {

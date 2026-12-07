@@ -14,6 +14,7 @@ Issue 090 records final paxkit dependency alignment to
 | 094 | resolved | [Gateway admission repeats policy and budget checks before generation](094-atomic-hosting-admission.md) | medium | hosting / gateway accounting |
 | 093 | resolved | [Hosting service and owner routes missing from browser Worker](093-hosting-service-browser-ingress.md) | high | auth / Worker / hosting |
 | 092 | resolved | [Zero monthly token caps reject funded model requests](092-zero-monthly-token-limit.md) | medium | hosting / configuration / model accounting |
+| 091 | resolved | [Conversation execution depends on the initiating event stream](091-conversation-stream-disconnect.md) | high | conversation / streaming |
 | 090 | resolved | [Internal alias failures stall replay and saturate storage](090-tunnel-replay-and-session-lock-contention.md) | high | ACP / snapshots / storage |
 | 073 | resolved | [Stable historical text waits forever and inflates the visible queue](073-secretary-stable-history-and-pending-count.md) | high | Secretary / storage / status |
 | 060 | resolved | [Backend failures discard refreshed browser session cookies](060-refreshed-session-cookie-loss.md) | high | auth / Worker / regional gateway |

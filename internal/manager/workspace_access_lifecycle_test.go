@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pax-beehive/pax-manager/internal/manager/domain"
@@ -94,17 +95,15 @@ func TestWorkspaceAccessLifecycleKeepsGrantForInternalRouteRecovery(t *testing.T
 	require.NoError(t, err)
 }
 
-type workspaceFailingTurnWriter struct{ header http.Header }
+type failedWorkspacePromptStore struct{ canonicalSessionStore }
 
-func (w *workspaceFailingTurnWriter) Header() http.Header { return w.header }
-func (*workspaceFailingTurnWriter) Write([]byte) (int, error) {
-	return 0, errors.New("connection closed before dispatch")
+func (failedWorkspacePromptStore) NextAgentACPRequestID(context.Context, string) (int64, error) {
+	return 0, errors.New("could not allocate a prompt request ID")
 }
-func (*workspaceFailingTurnWriter) WriteHeader(int) {}
-func (*workspaceFailingTurnWriter) Flush()          {}
 
 func TestWorkspaceAccessLifecycleExpiresGrantWhenPromptWasNeverDispatched(t *testing.T) {
 	srv, fixture, _ := workspaceAccessFixture(t, domain.SessionApprovalModeAutoApproveAll)
+	srv.store = failedWorkspacePromptStore{srv.store.(canonicalSessionStore)}
 	runner := &conversationRunner{
 		service:      srv,
 		searchAccess: &domain.WorkspaceSearchAccess{},
@@ -112,10 +111,11 @@ func TestWorkspaceAccessLifecycleExpiresGrantWhenPromptWasNeverDispatched(t *tes
 			agentID: fixture.agentID, nodeID: fixture.nodeID,
 		},
 	}
-	writer := &workspaceFailingTurnWriter{header: make(http.Header)}
+	writer := httptest.NewRecorder()
 	_, err := srv.promptConversationOnce(t.Context(), writer, writer, runner,
 		conversationSession{managerID: "caller-session"}, nil, "turn-one", nil)
-	require.ErrorContains(t, err, "connection closed before dispatch")
+	require.ErrorContains(t, err, "could not allocate a prompt request ID")
+	assert.NotContains(t, writer.Body.String(), "turn_started")
 	_, err = callWorkspaceAccessTool(t, srv, fixture, "request_access", `{}`)
 	require.Error(t, err)
 }
