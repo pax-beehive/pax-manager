@@ -32,7 +32,7 @@ func (s *Service) wakeQueuedTurns(
 	go func() {
 		defer s.queueChecks.Delete(snapshot.AgentID)
 		defer func() { <-s.queueCheckSlots }()
-		workCtx, cancel := context.WithTimeout(s.queueContext, 10*time.Second)
+		workCtx, cancel := context.WithTimeout(s.turnContext, 10*time.Second)
 		defer cancel()
 		turns, err := s.conversationTurns.store.ListQueuedTurns(
 			workCtx,
@@ -112,7 +112,7 @@ func (s *Service) startQueuedTurn(
 	go func() {
 		defer release()
 		defer func() { <-s.queueRunSlots }()
-		runCtx, cancel := context.WithCancel(s.queueContext)
+		runCtx, cancel := context.WithCancel(s.turnContext)
 		defer cancel()
 		prompt, err := s.queuedTurnPrompt(runCtx, user, turn)
 		if err != nil {

@@ -42,8 +42,8 @@ type Service struct {
 	customerAnalyticsAt   time.Time
 	customerAnalyticsRows []domain.CustomerAnalytics
 	shortPairingStore     domain.ShortPairingStore
-	queueContext          context.Context
-	queueCancel           context.CancelFunc
+	turnContext           context.Context
+	turnCancel            context.CancelFunc
 	cfg                   Config
 	store                 Store
 	transportStore        reliablemq.DurableStore
@@ -160,7 +160,7 @@ func newServer(cfg Config, store Store) *Service {
 		},
 	}
 	s.conversationTurns = newConversationTurnQueue(transportBaseStore)
-	s.queueContext, s.queueCancel = context.WithCancel(context.Background())
+	s.turnContext, s.turnCancel = context.WithCancel(context.Background())
 	s.queueCheckSlots = make(chan struct{}, 8)
 	s.queueRunSlots = make(chan struct{}, 32)
 	s.acpRuntime = newACPRuntimeProjector(func() time.Time { return s.clock() })
@@ -210,8 +210,8 @@ func (s *Service) CloseTransportStore(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	if s.queueCancel != nil {
-		s.queueCancel()
+	if s.turnCancel != nil {
+		s.turnCancel()
 	}
 	var err error
 	if s.transportProducers != nil {
