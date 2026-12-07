@@ -205,10 +205,10 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 		managerSessionID:    session.managerID,
 		searchAccessOwnerID: principal.User.UserID,
 	}
+	defer runner.releaseConversationClaim()
 	if session.nativeID == "" {
 		session, err = s.createConversationSession(r.Context(), principal, &runner, req)
 		if err != nil {
-			runner.releaseConversationClaim()
 			status, message := endpointErrorStatus(err)
 			writeHTTPError(w, status, "Agent session startup failed. "+message)
 			return
@@ -229,9 +229,11 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 		events: make(chan []byte, conversationResponseBuffer),
 	}
 	runCtx := logging.With(s.turnContext, logging.FromContext(ctx)...)
+	run := runner
+	runner.releaseStartupClaim = nil
 	go func() {
 		defer close(stream.events)
-		defer runner.releaseConversationClaim()
+		defer run.releaseConversationClaim()
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				logging.Error(
@@ -246,7 +248,7 @@ func (s *Service) handleConversation(w http.ResponseWriter, r *http.Request) {
 			runCtx,
 			stream,
 			stream,
-			&runner,
+			&run,
 			agent,
 			session,
 			principal,
